@@ -3,9 +3,11 @@ import time
 import hmac
 import hashlib
 import requests
+import os
 from cryptography.hazmat.primitives.asymmetric import rsa, padding, ec
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 # --- CONFIGURATION ---
 GATEWAY_IP = "172.20.0.10"  
@@ -33,6 +35,43 @@ def send_spa_packet():
     sock.sendto(spa_payload, (GATEWAY_IP, SPA_PORT))
     sock.close()
 
+def send_telemetry(session_key):
+    base_url = f"http://{GATEWAY_IP}:{APP_PORT}"
+
+    # Simulate UAV telemetry payload
+    telemetry_payload = (
+        f"NODE:{NODE_ID} | "
+        f"LAT:19.0760 | LON:72.8777 | "
+        f"ALT:120m | SPD:15m/s | "
+        f"BATT:87% | STATUS:NOMINAL"
+    ).encode()
+
+    # Encrypt with AES-256-GCM
+    aesgcm = AESGCM(session_key)
+    nonce = os.urandom(12)  # 96-bit nonce, unique per message
+    ciphertext = aesgcm.encrypt(nonce, telemetry_payload, None)
+
+    print(f"\n[📡] Sending encrypted telemetry...")
+    print(f"     Plaintext : {telemetry_payload.decode()}")
+    print(f"     Nonce     : {nonce.hex()[:16]}...")
+    print(f"     Ciphertext: {ciphertext.hex()[:32]}...")
+
+    resp = requests.post(f"{base_url}/telemetry", json={
+        "node_id": NODE_ID,
+        "nonce": nonce.hex(),
+        "ciphertext": ciphertext.hex()
+    })
+
+    result = resp.json()
+    if result.get("status") == "ok":
+        # Decrypt the ACK from gateway
+        ack_nonce = bytes.fromhex(result["ack_nonce"])
+        ack_ciphertext = bytes.fromhex(result["ack_ciphertext"])
+        ack_plaintext = aesgcm.decrypt(ack_nonce, ack_ciphertext, None)
+        print(f"[✓] Gateway ACK (decrypted): {ack_plaintext.decode()}")
+    else:
+        print(f"[✗] Telemetry rejected: {result.get('reason')}")
+
 def authenticate_with_gateway():
     base_url = f"http://{GATEWAY_IP}:{APP_PORT}"
     
@@ -54,7 +93,6 @@ def authenticate_with_gateway():
     )
 
     # Step 3: Sign BOTH the Challenge AND the Drone's DH Public Key
-    # This proves the drone generated this specific DH key and prevents MITM
     print("[*] Using TPM to sign (Challenge + DH Public Key)...")
     message_to_sign = bytes.fromhex(challenge_hex) + drone_dh_pub_pem
     signature = tpm_private_key.sign(
@@ -62,21 +100,9 @@ def authenticate_with_gateway():
         padding.PKCS1v15(),
         hashes.SHA256()
     )
-    
-    # Step 4: Compute the Shared Secret and Session Key Locally!
-    gw_dh_pub = serialization.load_pem_public_key(gw_dh_pub_pem)
-    shared_secret = drone_dh_priv.exchange(ec.ECDH(), gw_dh_pub)
-    
-    session_key = HKDF(
-        algorithm=hashes.SHA256(),
-        length=32,
-        salt=bytes.fromhex(challenge_hex),
-        info=b"fanet-session-key"
-    ).derive(shared_secret)
 
-    print(f"[🔐] Derived AES-256 Session Key: {session_key.hex()[:16]}... (Hidden)")
-    
-    # Step 5: Send the Cryptographic Proof back to the Zero-Trust Adjudicator
+    # Step 4: Send the Cryptographic Proof to the Zero-Trust Adjudicator
+    # NOTE: Session key is NOT derived yet — wait for gateway decision first
     print("\n[*] Submitting Identity and DH Public Key to Policy Engine...")
     payload = {
         "node_id": NODE_ID,
@@ -84,17 +110,51 @@ def authenticate_with_gateway():
         "signature": signature.hex(),
         "public_key": tpm_public_key_pem
     }
-    
+
     auth_resp = requests.post(f"{base_url}/authenticate", json=payload)
     result_data = auth_resp.json()
-    
+
     print("\n" + "="*40)
     print(" ZERO TRUST ADJUDICATOR RESULT ")
     print("="*40)
     print(f" Trust Score:  {result_data.get('trust_score')}")
     print(f" TPM Verified: {result_data.get('tpm_verified')}")
     print(f" Decision:     {result_data.get('decision')}")
+    print(f" Action:       {result_data.get('action')}")
+    print("-------- Reasoning --------")
+    for reason in result_data.get('reasons', []):
+        print(f"  • {reason}")
     print("="*40)
+
+    decision = result_data.get('decision')
+
+    # Step 5: Only derive session key if gateway granted access
+    if decision == 'ALLOW':
+        print("\n[*] Access granted — deriving session key...")
+        gw_dh_pub = serialization.load_pem_public_key(gw_dh_pub_pem)
+        shared_secret = drone_dh_priv.exchange(ec.ECDH(), gw_dh_pub)
+        session_key = HKDF(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=bytes.fromhex(challenge_hex),
+            info=b"fanet-session-key"
+        ).derive(shared_secret)
+        print(f"[🔐] Derived AES-256 Session Key: {session_key.hex()[:16]}... (Hidden)")
+
+        send_telemetry(session_key)
+
+    # Step 6: Handle step-up authentication
+    elif decision == 'CHALLENGE':
+        print("\n[!] Gateway issued CHALLENGE — re-initiating SPA handshake...")
+        time.sleep(1)
+        send_spa_packet()
+        print("[*] Waiting for firewall state to update...")
+        time.sleep(1.5)
+        print("[*] Re-attempting authentication after SPA renewal...")
+        authenticate_with_gateway()
+
+    elif decision == 'DENY':
+        print("\n[✗] Access permanently denied — IP has been blocked by gateway.")
 
 if __name__ == '__main__':
     send_spa_packet()
