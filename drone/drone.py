@@ -16,13 +16,40 @@ APP_PORT = 5000
 SHARED_HMAC_KEY = b"super_secret_fanet_key"
 NODE_ID = "FANET-UAV-001"
 
+KEY_PATH = "/app/keys/tpm_key.pem"
+
 print(f"[*] Initializing Node: {NODE_ID}")
-print("[*] Simulating TPM 2.0 Identity Generation (RSA-2048)...")
-tpm_private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+if os.path.exists(KEY_PATH):
+    print("[*] Loading existing TPM key from persistent volume...")
+    with open(KEY_PATH, "rb") as f:
+        tpm_private_key = serialization.load_pem_private_key(f.read(), password=None)
+    print("[+] TPM key loaded — identity is consistent across reboots")
+else:
+    print("[*] No existing key found — generating new TPM RSA-2048 key...")
+    os.makedirs(os.path.dirname(KEY_PATH), exist_ok=True)
+    tpm_private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    with open(KEY_PATH, "wb") as f:
+        f.write(tpm_private_key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.TraditionalOpenSSL,
+            encryption_algorithm=serialization.NoEncryption()
+        ))
+    print("[+] New TPM key generated and saved to persistent volume")
+
+# Derive public key AFTER tpm_private_key is set — works for both branches
 tpm_public_key_pem = tpm_private_key.public_key().public_bytes(
     encoding=serialization.Encoding.PEM,
     format=serialization.PublicFormat.SubjectPublicKeyInfo
 ).decode()
+
+# Only print on first run when key was just generated
+if not os.path.exists(KEY_PATH.replace(".pem", "_registered.flag")):
+    print(f"\n[📌] FIRST RUN — Pin this public key in gateway DEVICE_REGISTRY for {NODE_ID}:")
+    print(tpm_public_key_pem)
+    print("[📌] Then restart the gateway container.\n")
+    # Create a flag file so we don't print on subsequent runs
+    open(KEY_PATH.replace(".pem", "_registered.flag"), "w").close()
 
 def send_spa_packet():
     timestamp = str(time.time())
@@ -107,8 +134,8 @@ def authenticate_with_gateway():
     payload = {
         "node_id": NODE_ID,
         "drone_dh_pub": drone_dh_pub_pem.decode(),
-        "signature": signature.hex(),
-        "public_key": tpm_public_key_pem
+        "signature": signature.hex()
+        # "public_key": tpm_public_key_pem
     }
 
     auth_resp = requests.post(f"{base_url}/authenticate", json=payload)
@@ -157,6 +184,8 @@ def authenticate_with_gateway():
         print("\n[✗] Access permanently denied — IP has been blocked by gateway.")
 
 if __name__ == '__main__':
+    print(f"[*] TPM Public Key (pin this in gateway registry):")
+    print(tpm_public_key_pem)
     send_spa_packet()
     print("[*] Waiting 1.5 seconds for network firewall state to update...")
     time.sleep(1.5) 

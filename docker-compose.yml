@@ -13,9 +13,20 @@ services:
     container_name: drone_node
     depends_on:
       - gateway
+    volumes:
+      - drone_keys:/app/keys 
     networks:
       fanet:
         ipv4_address: 172.20.0.20
+  
+  attacker:
+    build: ./attacker
+    container_name: attacker_node
+    depends_on:
+      - gateway
+    networks:
+      fanet:
+        ipv4_address: 172.20.0.30
 
 networks:
   fanet:
@@ -23,3 +34,7 @@ networks:
     ipam:
       config:
         - subnet: 172.20.0.0/16
+
+volumes:
+  drone_keys:
+    name: fanet_drone_keys

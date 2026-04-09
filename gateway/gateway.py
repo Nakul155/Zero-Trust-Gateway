@@ -39,7 +39,16 @@ MAX_REAUTH_BEFORE_BLOCK = 5
 
 # Pre-approved device registry — in production this would be a database or HSM-backed store
 DEVICE_REGISTRY = {
-    "FANET-UAV-001": {"role": "scout", "clearance": "level-1"},
+    "FANET-UAV-001": {"role": "scout", "clearance": "level-1", 
+                        "public_key": """-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArb+d0RQ5/FVNWflYXSNO
+efpiwoV0RlGvQBvFPQbWxsdQlDEd1yy1rG/USPosJImP2MtL7vI9bHOHC7cd5yHV
+EsqOSNZOgZlR29LAiRgu3IQbnwgEINez8JBAlP5szRIr5cnwkVoZwbZCLDEeAqRF
+oagDVqrUehK2NNZaXcyhBzqts76qpKy5C4jdc3tuIvsBrayx4Kmqk6VCHfz0nY5Y
+TJMRaDPPw+YsYMenNnz5Icr844y6L294Tm0CBmNNJWA0GoqRRlPuHaj5IwONdURY
+JwPdr6pyRWw2bhaYIYxrV9+PcBSNzjHrXP9iXWL6Bth6TzANlOhpvQ4odMmrnfSt
+fwIDAQAB
+-----END PUBLIC KEY-----"""},
     "FANET-UAV-002": {"role": "relay",  "clearance": "level-1"},
 }
 
@@ -204,13 +213,11 @@ def authenticate():
 
         node_id = data.get('node_id')
         signature_hex = data.get('signature')
-        public_key_pem = data.get('public_key')
         drone_dh_pub_pem = data.get('drone_dh_pub')
 
-        if not all([node_id, signature_hex, public_key_pem, drone_dh_pub_pem]):
+        if not all([node_id, signature_hex, drone_dh_pub_pem]):
             return jsonify({"decision": "DENY", "reason": "Missing required fields"}), 400
 
-        public_key_pem = public_key_pem.encode()
         drone_dh_pub_pem = drone_dh_pub_pem.encode()
 
         session = active_sessions.get(node_id)
@@ -223,17 +230,36 @@ def authenticate():
 
         # --- STEP 1: TPM SIGNATURE VERIFICATION ONLY (no key derivation yet) ---
         try:
-            public_key = serialization.load_pem_public_key(public_key_pem)
+            # Reject unknown nodes immediately — no pinned key means no trust
+            device = DEVICE_REGISTRY.get(node_id)
+            if not device or "public_key" not in device:
+                print(f"[-] Unknown node {node_id} — no pinned key in registry")
+                block_ip(request.remote_addr)
+                if node_id in active_sessions:
+                    del active_sessions[node_id]
+                return jsonify({
+                    "trust_score": 0,
+                    "tpm_verified": False,
+                    "decision": "DENY",
+                    "action": "IP_BLOCKED",
+                    "reasons": ["Unknown node — no pinned public key in registry"]
+                }), 403
+
+            # Verify against PINNED key — not whatever the client sent
+            pinned_key = serialization.load_pem_public_key(
+                device["public_key"].strip().encode()
+            )
             signature = bytes.fromhex(signature_hex)
             message_to_verify = bytes.fromhex(session["challenge"]) + drone_dh_pub_pem
 
-            public_key.verify(
+            pinned_key.verify(
                 signature,
                 message_to_verify,
                 padding.PKCS1v15(),
                 hashes.SHA256()
             )
             tpm_verified = True
+            print(f"[+] TPM signature verified against pinned key for {node_id}")
 
         except Exception as e:
             print(f"[-] TPM Verification failed: {e}")
